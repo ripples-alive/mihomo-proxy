@@ -279,7 +279,8 @@ STAGE=reload
 timeout --kill-after=2s "${REQUEST_TIMEOUT}s" wget --no-proxy --quiet --tries=1 \
     --timeout="$REQUEST_TIMEOUT" -O /dev/null --method=PUT \
     --header="Authorization: Bearer $PASSWORD" --body-data='{"path": "", "payload": ""}' \
-    "$CONTROLLER_URL/configs?force=true" || status warning "$?"
+    "$CONTROLLER_URL/configs?force=true"
+status ok 0
 refresh_all_providers || true
 
 STAGE=ui

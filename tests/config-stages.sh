@@ -53,6 +53,10 @@ case "$url" in
         [ "${MOCK_MODE:-}" != download-valid-slow ] || sleep 28
         cp "$REMOTE_CONFIG" "$output"
         ;;
+    */configs\?force=true)
+        [ "${MOCK_MODE:-}" != reload-failure ] || exit 8
+        : >"$output"
+        ;;
     */providers/proxies)
         [ "${MOCK_MODE:-}" != discovery-slow ] || sleep 4
         printf '{"providers":{"entry":{"vehicleType":"HTTP"},"selector":{"vehicleType":"Compatible"}}}\n' >"$output"
@@ -135,6 +139,14 @@ for path in '/configs?force=true' '/providers/proxies/entry' '/providers/rules/r
     grep -Fq "$path" "$FIXTURE/wget.log"
 done
 absent '/providers/proxies/selector'
+
+new_fixture reload-failure
+run_meta reload-failure
+expect_rc 8
+grep -Fq '"stage":"reload","result":"failed","rc":8' "$FIXTURE/stdout"
+absent '/providers/proxies'
+absent '/providers/rules'
+absent '/upgrade/ui'
 
 new_fixture refresh
 run_meta fast --refresh-providers-only
