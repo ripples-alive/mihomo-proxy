@@ -154,6 +154,9 @@ rule providers and attempts a UI update. HTTP providers are discovered from the
 controller API; synthetic Compatible providers (including selectors) are skipped.
 If discovery is unavailable, the generated YAML provider sections are used as a
 fallback and the incomplete discovery is reported.
+If the controller rejects the reload or the reload request fails, the command
+reports the failed reload stage and exits nonzero before refreshing providers
+or updating the UI. The staged files remain available for diagnosis.
 
 Deployment tools can separate configuration generation from runtime updates:
 
