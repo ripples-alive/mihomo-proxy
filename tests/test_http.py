@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from email.policy import HTTP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -44,7 +45,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 target = urlsplit(self.path)
                 path = target.path + ("?" + target.query if target.query else "")
-                upstream.sendall(f"GET {path} HTTP/1.1\r\n".encode() + self.headers.as_bytes())
+                upstream.sendall(f"GET {path} HTTP/1.1\r\n".encode() + self.headers.as_bytes(policy=HTTP))
             peers = {self.connection: upstream, upstream: self.connection}
             while True:
                 ready, _, _ = select.select(list(peers), [], [], 5)
@@ -281,6 +282,22 @@ class Requests(unittest.TestCase):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
         return context, cert
+
+    def test_https_origin_headers_inside_authenticated_tunnel(self):
+        context, cert = self.tls_context()
+        secure = self.server(context)
+        self.proxy.routes = {"second.example.test:443": secure.server_port}
+        self.run_cli(
+            GENERATE,
+            CONFIG_URL="https://second.example.test/profile",
+            HTTPS_PROXY=self.proxy.url.replace("://", "://user:fixture@"),
+            SSL_CERT_FILE=str(cert),
+        )
+        self.assertEqual(self.proxy.calls, [("CONNECT", "second.example.test:443", False, b"")])
+        self.assertEqual(self.proxy.proxy_auth, [True])
+        self.assertEqual(secure.proxy_auth, [False])
+        self.assertEqual(secure.hosts, [["second.example.test"]])
+        self.assertEqual(secure.user_agents, ["MihomoProxyFetch/1.0"])
 
     def test_proxied_host_and_user_agent_per_redirect(self):
         context, cert = self.tls_context()

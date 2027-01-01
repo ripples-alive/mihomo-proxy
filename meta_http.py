@@ -16,10 +16,16 @@ from urllib.request import (
     Request,
     build_opener,
     getproxies_environment,
+    proxy_bypass,
 )
 
 
-def proxy_for(url):
+def download_proxies():
+    env = getproxies_environment()
+    return {scheme: proxy for scheme in ("http", "https") if (proxy := env.get(scheme) or env.get("all"))}
+
+
+def bypass_proxy(url):
     target = urlsplit(url)
     proxies = getproxies_environment()
     host = (target.hostname or "").rstrip(".")
@@ -27,39 +33,37 @@ def proxy_for(url):
     for entry in proxies.get("no", "").lower().split(","):
         suffix = entry.strip().removeprefix("*.").lstrip(".")
         if suffix == "*" or suffix == host:
-            return None
+            return True
         suffix = suffix.removesuffix(f":{port}").strip("[]").rstrip(".")
         if suffix and (host == suffix or host.endswith("." + suffix)):
+            return True
+    # Match ProxyHandler's own exclusions before attaching proxy credentials.
+    return proxy_bypass(target.netloc)
+
+
+class DownloadProxyHandler(ProxyHandler):
+    def proxy_open(self, req, proxy, type):
+        # urllib prepares Host from the origin before calling this hook on each hop.
+        if bypass_proxy(req.full_url):
             return None
-    return proxies.get(target.scheme) or proxies.get("all")
-
-
-def configure_proxy(request):
-    proxy = proxy_for(request.full_url)
-    if not proxy:
-        return
-    address = urlsplit(proxy if "://" in proxy else "http://" + proxy)
-    if address.scheme != "http" or not address.hostname:
-        raise ValueError
-    if address.username:
-        credentials = unquote(address.username) + ":" + unquote(address.password or "")
-        token = base64.b64encode(credentials.encode()).decode("ascii")
-        request.add_unredirected_header("Proxy-Authorization", "Basic " + token)
-    request.set_proxy(address.netloc.rsplit("@", 1)[-1], "http")
+        address = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+        if address.scheme != "http" or not address.hostname:
+            raise ValueError
+        if address.username:
+            # Keep credentials scoped to this hop, including redirects to NO_PROXY.
+            credentials = unquote(address.username) + ":" + unquote(address.password or "")
+            token = base64.b64encode(credentials.encode()).decode("ascii")
+            req.add_unredirected_header("Proxy-Authorization", "Basic " + token)
+        endpoint = address.netloc.rsplit("@", 1)[-1]
+        return super().proxy_open(req, "http://" + endpoint, type)
 
 
 class DownloadRedirects(HTTPRedirectHandler):
-    def __init__(self, use_proxy):
-        self.use_proxy = use_proxy
-
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         scheme = urlsplit(newurl).scheme
         if scheme != "https" and not (req.type == scheme == "http"):
             return None
-        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if redirected and self.use_proxy:
-            configure_proxy(redirected)
-        return redirected
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class NoRedirects(HTTPRedirectHandler):
@@ -71,10 +75,8 @@ def download(url, route, timeout):
     request = Request(url, headers={"User-Agent": "MihomoProxyFetch/1.0"})
     if request.type not in ("http", "https") or not request.host:
         return 7
-    use_proxy = route == "proxy"
-    if use_proxy:
-        configure_proxy(request)
-    opener = build_opener(ProxyHandler({}), DownloadRedirects(use_proxy))
+    handler = DownloadProxyHandler(download_proxies()) if route == "proxy" else ProxyHandler({})
+    opener = build_opener(handler, DownloadRedirects())
     with opener.open(request, timeout=timeout) as response:
         if response.status == 206:
             return 8
@@ -132,7 +134,8 @@ def main():
     action, *args = sys.argv[1:]
     url = os.environ["REQUEST_URL"]
     if action == "route":
-        print("proxy" if proxy_for(url) else "direct")
+        use_proxy = urlsplit(url).scheme in download_proxies() and not bypass_proxy(url)
+        print("proxy" if use_proxy else "direct")
         return 0
     mode, seconds = args
     if action == "download":
