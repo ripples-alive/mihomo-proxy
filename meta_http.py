@@ -110,6 +110,8 @@ def failure_code(error):
     # CONNECT rejections arrive as OSError without errno, not HTTPError.
     if isinstance(error, HTTPError) or str(error).startswith("Tunnel connection failed:"):
         return 8
+    if isinstance(error, ssl.SSLEOFError):
+        return 4
     if isinstance(error, ssl.SSLError):
         return 5
     if isinstance(error, TimeoutError):
