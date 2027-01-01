@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -45,6 +46,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Location", data.decode())
         self.send_header("Content-Length", str(len(data) + server.extra_bytes))
         self.end_headers()
+        if self.command == "CONNECT" and status == 200 and not server.tunnel:
+            # Send EOF before the certificate. Drain ClientHello to avoid a TCP reset.
+            self.connection.shutdown(socket.SHUT_WR)
+            self.rfile.read()
+            return
         if self.command == "CONNECT" and server.tunnel:
             # Terminate the tunnel locally so the client sees an untrusted certificate.
             try:
@@ -208,7 +214,7 @@ class Requests(unittest.TestCase):
             )
             self.assertEqual(result.stdout.strip().decode(), route)
 
-    def test_https_verification_and_downgrade(self):
+    def tls_context(self):
         cert, key = self.base / "cert.pem", self.base / "key.pem"
         subprocess.run(
             [
@@ -234,6 +240,26 @@ class Requests(unittest.TestCase):
         )
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
+        return context, cert
+
+    def test_connect_handshake_eof_retries_direct(self):
+        context, cert = self.tls_context()
+        secure = self.server(context)
+        target = f"127.0.0.1:{secure.server_port}"
+        self.proxy.responses[target] = (200, b"")
+        records = self.run_cli(
+            GENERATE, CONFIG_URL=secure.url + SUBSCRIPTION, HTTPS_PROXY=self.proxy.url, SSL_CERT_FILE=str(cert)
+        )
+        self.assertEqual(
+            [(r["attempt"], r["route"], r["rc"], r["failure_class"]) for r in records if r["stage"] == "download"],
+            [(1, "proxy", 4, "network"), (2, "direct", 0, "")],
+        )
+        self.assertEqual(self.proxy.calls, [("CONNECT", target, False, b"")])
+        self.assertEqual(secure.calls, [("GET", SUBSCRIPTION, False, b"")])
+        self.assertEqual(self.remote.read_bytes(), PROFILE)
+
+    def test_https_verification_and_downgrade(self):
+        context, cert = self.tls_context()
         secure = self.server(context)
         url = secure.url + SUBSCRIPTION
         records = self.run_cli(GENERATE, 5, CONFIG_URL=url)
