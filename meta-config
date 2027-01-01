@@ -39,7 +39,7 @@ DOWNLOAD_TEMP=
 DOWNLOAD_ATTEMPT=0
 DOWNLOAD_ROUTE=
 DOWNLOAD_STARTED=0
-REFRESH_TEMP=
+RENDER_TEMP=
 status() {
     # Provider names in this protocol are URI encoded; raw HTTP bodies, URLs
     # and credentials must never become status records.
@@ -67,7 +67,7 @@ status() {
 cleanup() {
     local rc=$?
     [ -z "$DOWNLOAD_TEMP" ] || rm -f -- "$DOWNLOAD_TEMP"
-    [ -z "$REFRESH_TEMP" ] || rm -rf -- "$REFRESH_TEMP"
+    [ -z "$RENDER_TEMP" ] || rm -f -- "$RENDER_TEMP"
     if [ "$rc" -ne 0 ]; then status failed "$rc"; fi
 }
 trap cleanup EXIT
@@ -75,52 +75,44 @@ trap 'exit 124' TERM
 
 echo "meta config"
 
-DIR_NAME=${DIR_NAME:-$(dirname $(readlink -f $0))}
+DIR_NAME=${DIR_NAME:-$(dirname "$(readlink -f "$0")")}
 DIR_NAME=${DIR_NAME:-"."}
-source "$DIR_NAME/meta-env"
+SCRIPT_DIR=$DIR_NAME
+# A source-only staging directory contains the generator, .env and local hook.
+if [[ ! -f "$SCRIPT_DIR/meta-env" && "$DIR_NAME" == */.mihomo-source-* ]]; then
+    SCRIPT_DIR="$(dirname "$DIR_NAME")/mihomo"
+fi
+source "$SCRIPT_DIR/meta-env"
+HTTP_HELPER="$SCRIPT_DIR/meta_http.py"
 
 CHOWN="chown -R $OWNER:$OWNER ."
 if [ "$MODE" != refresh-providers-only ]; then
     STAGE=permissions
     if ! $CHOWN 2>/dev/null; then
         echo "No permission, using sudo"
-        export OWNER
+        export OWNER CONFIG_URL PASSWORD
         mode_args=()
         [ "$MODE" = full ] || mode_args=("--$MODE")
         [ "$DOWNLOAD_DIRECT_FALLBACK" = false ] || mode_args+=(--download-direct-fallback)
-        exec sudo --preserve-env=OWNER "$0" "${mode_args[@]}" \
+        exec sudo --preserve-env=OWNER,CONFIG_URL,PASSWORD \
+            --preserve-env=http_proxy,https_proxy,all_proxy,no_proxy \
+            --preserve-env=HTTP_PROXY,HTTPS_PROXY,ALL_PROXY,NO_PROXY \
+            "$0" "${mode_args[@]}" \
             --request-timeout "$REQUEST_TIMEOUT" --refresh-timeout "$REFRESH_TIMEOUT"
     fi
 fi
 
-urlencode() {
-    if command -v jq >/dev/null 2>&1; then
-        jq -rn --arg value "$1" '$value|@uri'
-    elif command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"
-    else
-        # Bash-only fallback, including UTF-8 names encoded one byte at a time.
-        local LC_ALL=C char i
-        for ((i=0; i<${#1}; i++)); do
-            char=${1:i:1}
-            case "$char" in
-                [a-zA-Z0-9.~_-]) printf '%s' "$char" ;;
-                *) printf '%%%02X' "'$char" ;;
-            esac
-        done
-    fi
+controller_request() {
+    local method=$1 path=$2 limit=$3
+    REQUEST_URL="$CONTROLLER_URL$path" PASSWORD="$PASSWORD" \
+        timeout --kill-after=2s "${limit}s" python3 -I "$HTTP_HELPER" controller "$method" "$limit"
 }
 
-controller_request() {
-    local method=$1 path=$2 remaining limit
-    remaining=$((REFRESH_DEADLINE - SECONDS))
+refresh_request() {
+    local remaining=$((REFRESH_DEADLINE - SECONDS)) limit=$REQUEST_TIMEOUT
     [ "$remaining" -gt 0 ] || return 124
-    limit=$REQUEST_TIMEOUT
     [ "$limit" -le "$remaining" ] || limit=$remaining
-    timeout --kill-after=2s "${limit}s" wget --no-proxy --quiet \
-        --timeout="$limit" --tries=1 --output-document="$REFRESH_TEMP/response" \
-        --method="$method" --header="Authorization: Bearer $PASSWORD" \
-        "$CONTROLLER_URL$path"
+    controller_request "$1" "$2" "$limit"
 }
 
 provider_names_from_config() {
@@ -147,28 +139,23 @@ provider_names_from_config() {
 refresh_providers() {
     local kind="$1"
     local section="$2"
-    local provider provider_path providers
+    local provider_path providers rc
 
-    local rc
-    if command -v jq >/dev/null 2>&1 && controller_request GET "/providers/$kind" &&
-        providers=$(jq -er '.providers | objects | [to_entries[] | select(.value.vehicleType == "HTTP") | .key] | join("\n")' "$REFRESH_TEMP/response"); then
-        :
-    else
+    providers=$(refresh_request GET "/providers/$kind") || {
         # Preserve the manual YAML fallback, but report discovery failure so
         # orchestration can independently verify every required runtime provider.
         rc=$?
         status warning "$rc" "$kind"
         REFRESH_FAILED=1
-        providers=$(provider_names_from_config "$section")
-    fi
-    if [ -z "$providers" ]; then
-        return 0
-    fi
+        providers=$(provider_names_from_config "$section" | python3 -I -c '
+import sys, urllib.parse
+for line in sys.stdin:
+    print(urllib.parse.quote(line.rstrip("\n"), safe=""))')
+    }
 
-    while IFS= read -r provider; do
-        [ -n "$provider" ] || continue
-        provider_path=$(urlencode "$provider")
-        if controller_request PUT "/providers/$kind/$provider_path"; then
+    while IFS= read -r provider_path; do
+        [ -n "$provider_path" ] || continue
+        if refresh_request PUT "/providers/$kind/$provider_path"; then
             status ok 0 "$kind" "$provider_path"
         else
             rc=$?
@@ -182,7 +169,6 @@ refresh_all_providers() {
     STAGE=refresh
     REFRESH_DEADLINE=$((SECONDS + REFRESH_TIMEOUT))
     REFRESH_FAILED=0
-    REFRESH_TEMP=$(mktemp -d)
     refresh_providers proxies proxy-providers
     refresh_providers rules rule-providers
     if [ "$REFRESH_FAILED" -ne 0 ]; then status warning 2; return 2; fi
@@ -196,11 +182,7 @@ fi
 
 download_source() {
     local deadline=$((SECONDS + 190)) attempt remaining limit rc delay
-    local -a request_prefix=() request_options=()
-    DOWNLOAD_ROUTE=direct
-    if [ -n "${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-}}}}" ]; then
-        DOWNLOAD_ROUTE=proxy
-    fi
+    DOWNLOAD_ROUTE=$(REQUEST_URL="$CONFIG_URL" python3 -I "$HTTP_HELPER" route)
     for attempt in 1 2 3; do
         remaining=$((deadline - SECONDS))
         # Reserve the forced-kill grace inside the shared wall-clock budget.
@@ -209,26 +191,18 @@ download_source() {
         DOWNLOAD_STARTED=$SECONDS
         limit=60
         [ "$limit" -le "$((remaining - 2))" ] || limit=$((remaining - 2))
-        request_prefix=()
-        request_options=()
         if [ "$DOWNLOAD_DIRECT_FALLBACK" = true ] && [ "$attempt" -gt 1 ]; then
             DOWNLOAD_ROUTE=direct
-            request_prefix=(env -u http_proxy -u https_proxy -u all_proxy
-                -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u no_proxy -u NO_PROXY)
         fi
-        [ "$DOWNLOAD_ROUTE" != direct ] || request_options+=(--no-proxy)
-        : > "$DOWNLOAD_TEMP"
-        if "${request_prefix[@]}" timeout --kill-after=2s "${limit}s" wget \
-            "${request_options[@]}" \
-            --quiet --tries=1 --timeout="$limit" -O "$DOWNLOAD_TEMP" "$CONFIG_URL"; then
+        if REQUEST_URL="$CONFIG_URL" timeout --kill-after=2s "${limit}s" \
+            python3 -I "$HTTP_HELPER" download "$DOWNLOAD_ROUTE" "$limit" > "$DOWNLOAD_TEMP"; then
             if [ -s "$DOWNLOAD_TEMP" ]; then status ok 0; return 0; fi
             rc=65
         else
             rc=$?
         fi
         status warning "$rc"
-        # Retry transport failures explicitly, including failures Wget may
-        # consider fatal internally. Never retry HTTP, auth or certificate errors.
+        # Only transport failures and timeouts permit retry or fallback.
         case "$rc" in
             4|124|137) ;;
             *) return "$rc" ;;
@@ -249,17 +223,18 @@ mv -- "$DOWNLOAD_TEMP" remote.yaml
 DOWNLOAD_TEMP=
 STAGE=render
 
-cat <<EOF > config.yaml
-EOF
-cat remote.yaml >> config.yaml
-
-sed -i "s/^secret: .\+/secret: $PASSWORD/" config.yaml
-sed -i "s/address: [0-9.]\+/address: $BIND/" config.yaml
-sed -i "s/^external-controller: .\+:9090/external-controller: $CONTROLLER_BIND:9090/" config.yaml
-sed -i "s/listen: .\+:53/listen: $DNS_BIND:53/" config.yaml
-sed -i 's/enhanced-mode: fake-ip/enhanced-mode: redir-host/' config.yaml
-sed -i 's/auto-route: true/auto-route: false/' config.yaml
-sed -i 's/auto-detect-interface: true/auto-detect-interface: false/' config.yaml
+RENDER_TEMP=$(mktemp "$DIR_NAME/.config.yaml.XXXXXX")
+PASSWORD="$PASSWORD" awk '/^secret: .+/ { $0 = "secret: " ENVIRON["PASSWORD"] } { print }' \
+    remote.yaml > "$RENDER_TEMP"
+sed -i \
+    -e "s/address: [0-9.]\+/address: $BIND/" \
+    -e "s/^external-controller: .\+:9090/external-controller: $CONTROLLER_BIND:9090/" \
+    -e "s/listen: .\+:53/listen: $DNS_BIND:53/" \
+    -e 's/enhanced-mode: fake-ip/enhanced-mode: redir-host/' \
+    -e 's/auto-route: true/auto-route: false/' \
+    -e 's/auto-detect-interface: true/auto-detect-interface: false/' "$RENDER_TEMP"
+mv -- "$RENDER_TEMP" config.yaml
+RENDER_TEMP=
 
 if [ -f ./meta-config.local ]; then
     source ./meta-config.local
@@ -267,23 +242,19 @@ fi
 
 STAGE=permissions
 $CHOWN
-chmod 777 . providers || true
-chmod 666 *.db *.dat providers/*.yaml || true
-rm -rf wget-log* || true
+if [ "$SCRIPT_DIR" = "$DIR_NAME" ]; then
+    chmod 777 . providers || true
+    chmod 666 *.db *.dat providers/*.yaml || true
+fi
 
 STAGE=generate
 status ok 0
 if [ "$MODE" = generate-only ]; then exit 0; fi
 
 STAGE=reload
-timeout --kill-after=2s "${REQUEST_TIMEOUT}s" wget --no-proxy --quiet --tries=1 \
-    --timeout="$REQUEST_TIMEOUT" -O /dev/null --method=PUT \
-    --header="Authorization: Bearer $PASSWORD" --body-data='{"path": "", "payload": ""}' \
-    "$CONTROLLER_URL/configs?force=true"
+controller_request PUT "/configs?force=true" "$REQUEST_TIMEOUT"
 status ok 0
 refresh_all_providers || true
 
 STAGE=ui
-timeout --kill-after=2s 30s wget --no-proxy --quiet --timeout=30 --tries=1 -O /dev/null \
-    --method=POST --header="Authorization: Bearer $PASSWORD" \
-    --body-data='{"path": "", "payload": ""}' "$CONTROLLER_URL/upgrade/ui" || status warning "$?"
+controller_request POST "/upgrade/ui" 30 || status warning "$?"

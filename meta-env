@@ -3,9 +3,9 @@
 DIR_NAME=${DIR_NAME:-$(dirname $(readlink -f $0))}
 DIR_NAME=${DIR_NAME:-"."}
 echo "meta dir: ${DIR_NAME}"
-[ -f $DIR_NAME/.env ] && source $DIR_NAME/.env
+[ -f "$DIR_NAME/.env" ] && source "$DIR_NAME/.env"
 
-cd $DIR_NAME
+cd "$DIR_NAME"
 echo "current working dir: $(pwd)"
 
 OWNER=${OWNER:-$(id -u $(whoami))}
@@ -28,7 +28,7 @@ append_unique() {
     local -n values="$2"
     local existing
 
-    [ -n "$value" ] || return
+    [ -n "$value" ] || return 0
     for existing in "${values[@]}"; do
         [ "$existing" = "$value" ] && return
     done
@@ -156,4 +156,5 @@ done
 
 [ -z "$CONFIG_URL" ] && echo "CONFIG_URL not found"
 
-PASSWORD=${PASSWORD:-password}
+PASSWORD=${PASSWORD:-${CONTROLLER_SECRET:-${CLASH_SECRET:-password}}}
+export http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY

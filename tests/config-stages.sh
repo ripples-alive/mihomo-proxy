@@ -6,11 +6,12 @@ TEST_TMP=$(mktemp -d)
 trap 'rm -rf "$TEST_TMP"' EXIT
 FAKE_BIN=$TEST_TMP/bin
 REAL_TIMEOUT=$(command -v timeout)
+REAL_PYTHON=$(command -v python3)
 mkdir -p "$FAKE_BIN"
 cat >"$FAKE_BIN/timeout" <<'EOF'
 #!/bin/bash
 set -euo pipefail
-if [[ "${MOCK_MODE:-}" == download-timeout && "$*" == *https://example.invalid/subscription* ]]; then
+if [[ "${MOCK_MODE:-}" == download-timeout && "$*" == *" download "* ]]; then
     printf '%s\n' "$*" >>"$TIMEOUT_LOG"
     exit 124
 fi
@@ -20,65 +21,57 @@ cat >"$FAKE_BIN/ip" <<'EOF'
 #!/bin/bash
 exit 0
 EOF
-cat >"$FAKE_BIN/wget" <<'EOF'
+ln -s /usr/bin/true "$FAKE_BIN/chown"
+cat >"$FAKE_BIN/python3" <<'EOF'
 #!/bin/bash
 set -euo pipefail
-printf '%s\n' "$*" >>"$WGET_LOG"
-args=("$@")
-url=${args[-1]}
-output=/dev/stdout
-for ((i=0; i<${#args[@]}; i++)); do
-    case "${args[i]}" in
-        -O) output=${args[i+1]} ;;
-        --output-document=*) output=${args[i]#*=} ;;
-    esac
-done
-case "$url" in
+if [[ "$*" == *example.invalid* || "$*" == *dummy-password* ]]; then exit 99; fi
+if [[ "$2" == -c || "$3" == route ]]; then exec "$REAL_PYTHON" "$@"; fi
+case "$REQUEST_URL" in
     https://example.invalid/subscription)
-        printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
-            "${http_proxy:-}" "${https_proxy:-}" "${all_proxy:-}" \
-            "${HTTP_PROXY:-}" "${HTTPS_PROXY:-}" "${ALL_PROXY:-}" \
-            "${no_proxy:-}" "${NO_PROXY:-}" "$*" >>"$DOWNLOAD_ENV_LOG"
+        echo /subscription >>"$REQUEST_LOG"
+        echo "$4" >>"$ROUTE_LOG"
         count=$(cat "$DOWNLOAD_COUNTER" 2>/dev/null || echo 0)
         count=$((count + 1))
         printf '%s\n' "$count" >"$DOWNLOAD_COUNTER"
         if [[ "${MOCK_MODE:-}" == network-failure || ( "${MOCK_MODE:-}" == network-flaky && "$count" == 1 ) || ( "${MOCK_MODE:-}" == network-twice && "$count" -le 2 ) ]]; then
-            printf 'partial download, not a config\n' >"$output"
+            printf 'partial download, not a config\n'
             exit 4
         fi
         [ "${MOCK_MODE:-}" != certificate-failure ] || exit 5
-        [ "${MOCK_MODE:-}" != empty-download ] || { : >"$output"; exit 0; }
-        [ "${MOCK_MODE:-}" != download-failure ] || { echo 'secret-url-and-body' >&2; exit 8; }
+        [ "${MOCK_MODE:-}" != empty-download ] || exit 0
+        [ "${MOCK_MODE:-}" != download-failure ] || exit 8
         [ "${MOCK_MODE:-}" != download-slow ] || sleep 4
         [ "${MOCK_MODE:-}" != download-valid-slow ] || sleep 28
-        cp "$REMOTE_CONFIG" "$output"
+        cat "$REMOTE_CONFIG"
+        exit 0
         ;;
+    *) echo "${REQUEST_URL#http://}" >>"$REQUEST_LOG" ;;
+esac
+case "$REQUEST_URL" in
     */configs\?force=true)
         [ "${MOCK_MODE:-}" != reload-failure ] || exit 8
-        : >"$output"
         ;;
     */providers/proxies)
         [ "${MOCK_MODE:-}" != discovery-slow ] || sleep 4
-        printf '{"providers":{"entry":{"vehicleType":"HTTP"},"selector":{"vehicleType":"Compatible"}}}\n' >"$output"
+        echo entry
         ;;
     */providers/rules)
         [ "${MOCK_MODE:-}" != discovery-slow ] || sleep 4
-        printf '{"providers":{"rules":{"vehicleType":"HTTP"}}}\n' >"$output"
+        echo rules
         ;;
     */providers/proxies/entry|*/providers/rules/rules)
         [ "${MOCK_MODE:-}" != refresh-slow ] || sleep 4
         [ "${MOCK_MODE:-}" != refresh-failure ] || exit 8
-        printf '{}\n' >"$output"
         ;;
-    *) printf '{}\n' >"$output" ;;
 esac
 EOF
-chmod +x "$FAKE_BIN/"*
+chmod +x "$FAKE_BIN/"{ip,timeout,python3}
 
 new_fixture() {
     FIXTURE=$TEST_TMP/$1
     mkdir -p "$FIXTURE/providers"
-    cp "$ROOT/meta-env" "$ROOT/meta-config" "$FIXTURE/"
+    cp "$ROOT/meta-env" "$ROOT/meta-config" "$ROOT/meta_http.py" "$FIXTURE/"
     cat >"$FIXTURE/source.yaml" <<'EOF'
 secret: old
 external-controller: 127.0.0.1:9090
@@ -95,7 +88,7 @@ EOF
     cp "$FIXTURE/source.yaml" "$FIXTURE/config.yaml"
     cp "$FIXTURE/source.yaml" "$FIXTURE/remote.yaml"
     printf 'echo "# local hook" >> config.yaml\n' >"$FIXTURE/meta-config.local"
-    : >"$FIXTURE/wget.log"
+    : >"$FIXTURE/request.log"
 }
 run_meta() {
     local mode=$1
@@ -103,10 +96,10 @@ run_meta() {
     set +e
     (
         cd "$FIXTURE"
-        env PATH="$FAKE_BIN:$PATH" WGET_LOG="$FIXTURE/wget.log" \
-            REAL_TIMEOUT="$REAL_TIMEOUT" TIMEOUT_LOG="$FIXTURE/timeout.log" \
+        PATH="$FAKE_BIN:$PATH" REQUEST_LOG="$FIXTURE/request.log" \
+            REAL_PYTHON="$REAL_PYTHON" REAL_TIMEOUT="$REAL_TIMEOUT" TIMEOUT_LOG="$FIXTURE/timeout.log" \
             DOWNLOAD_COUNTER="$FIXTURE/download-count" \
-            DOWNLOAD_ENV_LOG="$FIXTURE/download-env.log" \
+            ROUTE_LOG="$FIXTURE/routes.log" \
             http_proxy="${TEST_PROXY:-}" https_proxy="${TEST_PROXY:-}" all_proxy="${TEST_PROXY:-}" \
             HTTP_PROXY="${TEST_PROXY:-}" HTTPS_PROXY="${TEST_PROXY:-}" ALL_PROXY="${TEST_PROXY:-}" \
             no_proxy=skip.invalid NO_PROXY=skip.invalid \
@@ -122,7 +115,7 @@ run_meta() {
 }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 expect_rc() { [ "$RC" -eq "$1" ] || fail "expected rc $1, got $RC ($FIXTURE)"; }
-absent() { if grep -Fq -- "$1" "$FIXTURE/wget.log"; then fail "unexpected request $1"; fi; }
+absent() { if grep -Fq -- "$1" "$FIXTURE/request.log"; then fail "unexpected request $1"; fi; }
 
 new_fixture generate
 run_meta refresh-slow --generate-only
@@ -136,7 +129,7 @@ new_fixture manual
 run_meta fast
 expect_rc 0
 for path in '/configs?force=true' '/providers/proxies/entry' '/providers/rules/rules' '/upgrade/ui'; do
-    grep -Fq "$path" "$FIXTURE/wget.log"
+    grep -Fq "$path" "$FIXTURE/request.log"
 done
 absent '/providers/proxies/selector'
 
@@ -155,7 +148,7 @@ cmp "$FIXTURE/source.yaml" "$FIXTURE/config.yaml"
 absent '/subscription'
 absent '/configs?force=true'
 absent '/upgrade/ui'
-grep -F '/providers/' "$FIXTURE/wget.log" | grep -Fq -- '--no-proxy'
+grep -Fq '/providers/proxies/entry' "$FIXTURE/request.log"
 
 new_fixture slow
 started=$SECONDS
@@ -216,7 +209,7 @@ new_fixture download-deadline
 run_meta download-timeout --generate-only
 expect_rc 124
 [ "$(wc -l <"$FIXTURE/timeout.log")" -eq 3 ] || fail 'timeout retry count is not bounded'
-grep -Fq -- '--kill-after=2s 60s wget' "$FIXTURE/timeout.log"
+grep -Fq -- '--kill-after=2s 60s python3' "$FIXTURE/timeout.log"
 grep -Fq '"attempt":3,"failure_class":"timeout"' "$FIXTURE/stdout"
 cmp "$FIXTURE/source.yaml" "$FIXTURE/config.yaml"
 cmp "$FIXTURE/source.yaml" "$FIXTURE/remote.yaml"
@@ -238,7 +231,7 @@ absent ':9090/'
 new_fixture bad-flag
 run_meta fast --unsupported
 expect_rc 64
-[ ! -s "$FIXTURE/wget.log" ] || fail 'unsupported flag caused network access'
+[ ! -s "$FIXTURE/request.log" ] || fail 'unsupported flag caused network access'
 run_meta fast --generate-only --refresh-providers-only
 expect_rc 64
 run_meta fast --refresh-timeout 0
@@ -256,11 +249,7 @@ new_fixture proxy-direct-fallback
 TEST_PROXY=http://127.0.0.1:9 run_meta network-twice --generate-only --download-direct-fallback
 expect_rc 0
 [ "$(cat "$FIXTURE/download-count")" -eq 3 ] || fail 'shared three-attempt budget was not used'
-head -n 1 "$FIXTURE/download-env.log" | grep -Fq 'http://127.0.0.1:9'
-tail -n 2 "$FIXTURE/download-env.log" | while IFS= read -r line; do
-    [[ "$line" == '||||||||'* ]] || fail 'proxy environment leaked into direct fallback'
-    [[ "$line" == *--no-proxy* ]] || fail 'direct fallback allows wgetrc proxy'
-done
+printf 'proxy\ndirect\ndirect\n' | cmp - "$FIXTURE/routes.log"
 grep -Fq '"attempt":1,"failure_class":"network","route":"proxy"' "$FIXTURE/stdout"
 grep -Fq '"attempt":2,"failure_class":"network","route":"direct"' "$FIXTURE/stdout"
 grep -Fq '"attempt":3,"failure_class":"","route":"direct"' "$FIXTURE/stdout"
@@ -269,7 +258,7 @@ cmp "$FIXTURE/source.yaml" "$FIXTURE/remote.yaml"
 new_fixture manual-keeps-proxy
 TEST_PROXY=http://127.0.0.1:9 run_meta network-flaky --generate-only
 expect_rc 0
-[ "$(grep -Fc 'http://127.0.0.1:9' "$FIXTURE/download-env.log")" -eq 2 ] || fail 'manual retry unexpectedly bypassed proxy'
+[ "$(grep -Fxc proxy "$FIXTURE/routes.log")" -eq 2 ] || fail 'manual retry unexpectedly bypassed proxy'
 
 new_fixture bounded-download-time
 # Shorten only this fixture's clock constants, keeping the real timeout utility.

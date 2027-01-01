@@ -1,11 +1,17 @@
 #!/bin/bash
+set -e
 
 echo "meta download"
 
-DIR_NAME=${DIR_NAME:-$(dirname $(readlink -f $0))}
-DIR_NAME=${DIR_NAME:-"."}
-source $DIR_NAME/meta-env
+DIR_NAME=${DIR_NAME:-$(dirname "$(readlink -f "$0")")}
+source "$DIR_NAME/meta-env"
 
 VERSION=1.19.11
-
-wget https://github.q2zy.com/https://github.com/MetaCubeX/mihomo/releases/download/v${VERSION}/mihomo-linux-amd64${MIHOMO_TAG:+-${MIHOMO_TAG}}-v${VERSION}.deb -O deb/mihomo-linux-amd64${MIHOMO_SUFFIX}-v${VERSION}.deb
+export REQUEST_URL="https://github.q2zy.com/https://github.com/MetaCubeX/mihomo/releases/download/v${VERSION}/mihomo-linux-amd64${MIHOMO_TAG:+-${MIHOMO_TAG}}-v${VERSION}.deb"
+destination="deb/mihomo-linux-amd64${MIHOMO_SUFFIX}-v${VERSION}.deb"
+temporary=$(mktemp "$destination.XXXXXX")
+trap 'rm -f -- "$temporary"' EXIT
+route=$(python3 -I ./meta_http.py route)
+python3 -I ./meta_http.py download "$route" 60 > "$temporary"
+[ -s "$temporary" ] || exit 65
+mv -- "$temporary" "$destination"
