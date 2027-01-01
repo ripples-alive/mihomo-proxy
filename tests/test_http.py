@@ -342,6 +342,29 @@ class Requests(unittest.TestCase):
         self.assertEqual(self.origin.hosts, [[urlsplit(self.url).netloc]])
         self.assertEqual(self.origin.user_agents, ["MihomoProxyFetch/1.0"])
 
+    def test_encoded_host_bypasses_authenticated_proxy(self):
+        target = f"http://%6cocalhost:{self.origin.server_port}/profile"
+        proxy = self.proxy.url.replace("://", "://user:fixture@")
+        records = self.run_cli(GENERATE, CONFIG_URL=target, HTTP_PROXY=proxy, NO_PROXY="localhost")
+        self.assertEqual(records[0]["route"], "direct")
+        self.assertFalse(self.proxy.calls)
+        self.assertEqual(self.origin.proxy_auth, [False])
+
+    def test_encoded_redirect_does_not_send_proxy_auth_to_origin(self):
+        url = "http://first.example.test/start"
+        target = f"http://%6cocalhost:{self.origin.server_port}/profile"
+        proxy = self.proxy.url.replace("://", "://user:fixture@")
+        for code in (301, 302):
+            with self.subTest(code=code):
+                self.proxy.responses[url] = (code, target.encode())
+                self.proxy.proxy_auth.clear()
+                self.origin.proxy_auth.clear()
+                self.run_cli(GENERATE, CONFIG_URL=url, HTTP_PROXY=proxy, NO_PROXY="localhost")
+                self.assertEqual(self.proxy.proxy_auth, [True])
+                self.assertEqual(self.origin.proxy_auth, [False])
+                self.assertEqual(self.origin.hosts[-1], [f"localhost:{self.origin.server_port}"])
+                self.assertEqual(self.origin.calls[-1][1], "/profile")
+
     def test_connect_handshake_eof_retries_direct(self):
         context, cert = self.tls_context()
         secure = self.server(context)
