@@ -2,6 +2,7 @@
 
 import json
 import os
+import select
 import shlex
 import shutil
 import socket
@@ -12,6 +13,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 GENERATE = ["--generate-only", "--download-direct-fallback"]
@@ -32,6 +34,28 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def forward(self, port):
+        # Route only fixture authorities to loopback. Leave the client's Host
+        # header intact for HTTP and relay TLS bytes untouched after CONNECT.
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as upstream:
+            if self.command == "CONNECT":
+                self.send_response_only(200)
+                self.end_headers()
+            else:
+                target = urlsplit(self.path)
+                path = target.path + ("?" + target.query if target.query else "")
+                upstream.sendall(f"GET {path} HTTP/1.1\r\n".encode() + self.headers.as_bytes())
+            peers = {self.connection: upstream, upstream: self.connection}
+            while True:
+                ready, _, _ = select.select(list(peers), [], [], 5)
+                if not ready:
+                    return
+                for source in ready:
+                    data = source.recv(65536)
+                    if not data:
+                        return
+                    peers[source].sendall(data)
+
     def handle_request(self):
         server = self.server
         assert isinstance(server, Server)
@@ -39,11 +63,17 @@ class Handler(BaseHTTPRequestHandler):
         authorized = self.headers.get("Authorization") == "Bearer " + SECRET
         server.calls.append((self.command, self.path, authorized, body))
         server.user_agents.append(self.headers.get("User-Agent"))
+        server.hosts.append(self.headers.get_all("Host", []))
+        server.proxy_auth.append("Proxy-Authorization" in self.headers)
+        if server.routes:
+            authority = self.path if self.command == "CONNECT" else urlsplit(self.path).netloc
+            self.forward(server.routes[authority])
+            return
         status, data = server.responses.get(self.path, (200, PROFILE))
         if status == 0:
             return  # closed connection before receiving a response
         self.send_response(status)
-        if status == 302:
+        if status in (301, 302):
             self.send_header("Location", data.decode())
         self.send_header("Content-Length", str(len(data) + server.extra_bytes))
         self.end_headers()
@@ -69,6 +99,9 @@ class Server(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.calls = []
         self.user_agents = []
+        self.hosts = []
+        self.proxy_auth = []
+        self.routes = {}
         self.responses = {}
         self.extra_bytes = 0
         self.tunnel: ssl.SSLContext | None = None
@@ -236,7 +269,7 @@ class Requests(unittest.TestCase):
                 "-subj",
                 "/CN=localhost",
                 "-addext",
-                "subjectAltName=IP:127.0.0.1",
+                "subjectAltName=IP:127.0.0.1,DNS:second.example.test,DNS:third.example.test",
                 "-keyout",
                 key,
                 "-out",
@@ -248,6 +281,49 @@ class Requests(unittest.TestCase):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
         return context, cert
+
+    def test_proxied_host_and_user_agent_per_redirect(self):
+        context, cert = self.tls_context()
+        second = self.server(context)
+        third = self.server(context)
+        self.proxy.routes = {
+            "first.example.test": self.origin.server_port,
+            "second.example.test:443": second.server_port,
+            "third.example.test:8443": third.server_port,
+        }
+        self.origin.responses["/start"] = (301, b"https://second.example.test/next")
+        second.responses["/next"] = (302, b"https://third.example.test:8443/end")
+        self.run_cli(
+            GENERATE, CONFIG_URL="http://first.example.test/start", ALL_PROXY=self.proxy.url, SSL_CERT_FILE=str(cert)
+        )
+        self.assertEqual(
+            [(method, path) for method, path, *_ in self.proxy.calls],
+            [
+                ("GET", "http://first.example.test/start"),
+                ("CONNECT", "second.example.test:443"),
+                ("CONNECT", "third.example.test:8443"),
+            ],
+        )
+        for origin, host in [
+            (self.origin, "first.example.test"),
+            (second, "second.example.test"),
+            (third, "third.example.test:8443"),
+        ]:
+            with self.subTest(host=host):
+                self.assertEqual(origin.hosts, [[host]])
+                self.assertEqual(origin.user_agents, ["MihomoProxyFetch/1.0"])
+        self.assertEqual(self.remote.read_bytes(), PROFILE)
+
+    def test_proxy_redirect_to_excluded_host_drops_proxy_auth(self):
+        url = "http://first.example.test/start"
+        self.proxy.responses[url] = (302, self.url.encode())
+        self.run_cli(
+            GENERATE, CONFIG_URL=url, HTTP_PROXY=self.proxy.url.replace("://", "://user:fixture@"), NO_PROXY="127.0.0.1"
+        )
+        self.assertEqual(self.proxy.proxy_auth, [True])
+        self.assertEqual(self.origin.proxy_auth, [False])
+        self.assertEqual(self.origin.hosts, [[urlsplit(self.url).netloc]])
+        self.assertEqual(self.origin.user_agents, ["MihomoProxyFetch/1.0"])
 
     def test_connect_handshake_eof_retries_direct(self):
         context, cert = self.tls_context()
