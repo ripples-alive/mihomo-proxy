@@ -25,11 +25,14 @@ def download_proxies():
     return {scheme: proxy for scheme in ("http", "https") if (proxy := env.get(scheme) or env.get("all"))}
 
 
-def bypass_proxy(url):
-    target = urlsplit(url)
+def bypass_proxy(request):
+    # Request.host is already percent-decoded, exactly as ProxyHandler sees it.
+    if not request.host or proxy_bypass(request.host):
+        return True
+    target = urlsplit("//" + request.host)
     proxies = getproxies_environment()
     host = (target.hostname or "").rstrip(".")
-    port = target.port or (443 if target.scheme == "https" else 80)
+    port = target.port or (443 if request.type == "https" else 80)
     for entry in proxies.get("no", "").lower().split(","):
         suffix = entry.strip().removeprefix("*.").lstrip(".")
         if suffix == "*" or suffix == host:
@@ -37,25 +40,27 @@ def bypass_proxy(url):
         suffix = suffix.removesuffix(f":{port}").strip("[]").rstrip(".")
         if suffix and (host == suffix or host.endswith("." + suffix)):
             return True
-    # Match ProxyHandler's own exclusions before attaching proxy credentials.
-    return proxy_bypass(target.netloc)
+    return False
 
 
 class DownloadProxyHandler(ProxyHandler):
     def proxy_open(self, req, proxy, type):
-        # urllib prepares Host from the origin before calling this hook on each hop.
-        if bypass_proxy(req.full_url):
+        req.remove_header("Proxy-authorization")
+        if bypass_proxy(req):
             return None
         address = urlsplit(proxy if "://" in proxy else "http://" + proxy)
         if address.scheme != "http" or not address.hostname:
             raise ValueError
-        if address.username:
-            # Keep credentials scoped to this hop, including redirects to NO_PROXY.
+        endpoint = address.netloc.rsplit("@", 1)[-1]
+        origin = req.host
+        result = super().proxy_open(req, "http://" + endpoint, type)
+        # HTTP uses an absolute request target. CONNECT changes the connection
+        # host but leaves the request target relative. A bypass changes neither.
+        if address.username and (req.has_proxy() or req.host != origin):
             credentials = unquote(address.username) + ":" + unquote(address.password or "")
             token = base64.b64encode(credentials.encode()).decode("ascii")
             req.add_unredirected_header("Proxy-Authorization", "Basic " + token)
-        endpoint = address.netloc.rsplit("@", 1)[-1]
-        return super().proxy_open(req, "http://" + endpoint, type)
+        return result
 
 
 class DownloadRedirects(HTTPRedirectHandler):
@@ -134,7 +139,7 @@ def main():
     action, *args = sys.argv[1:]
     url = os.environ["REQUEST_URL"]
     if action == "route":
-        use_proxy = urlsplit(url).scheme in download_proxies() and not bypass_proxy(url)
+        use_proxy = urlsplit(url).scheme in download_proxies() and not bypass_proxy(Request(url))
         print("proxy" if use_proxy else "direct")
         return 0
     mode, seconds = args
