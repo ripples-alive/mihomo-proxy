@@ -6,7 +6,7 @@ Install dependencies:
 
 ```bash
 sudo apt update
-sudo apt install iptables ipset
+sudo apt install iptables ipset python3 ca-certificates coreutils
 ```
 
 Clone this repo to `/etc/mihomo`.
@@ -20,7 +20,16 @@ PROXY_USERS=
 ```
 
 `CONFIG_URL` is required when running `meta-config` to download the remote
-configuration. The other values can usually be omitted.
+configuration. Keep `.env` private and use shell quoting for URLs. Set a
+unique controller secret in `PASSWORD`. If it is empty, the scripts use
+`CONTROLLER_SECRET`, then `CLASH_SECRET`, then the legacy default.
+
+Keep `meta_http.py` beside `meta-env` when updating an installation.
+Both `meta-config` and `meta-download` use the Python 3.10 through 3.14
+standard library. They pass URLs and credentials through the environment.
+HTTPS uses the system trust store. Install the issuing CA for private
+services. Downloads reject redirects from HTTPS to HTTP. Controller
+requests never follow redirects.
 
 Generate config and enable the service:
 
@@ -134,15 +143,6 @@ controller API URL used by the helper scripts is derived from this value;
 `0.0.0.0` is probed through `127.0.0.1`. Set `BIND`, `DNS_BIND`, or
 `CONTROLLER_BIND` only when you need a fixed listen address.
 
-## Tests
-
-Run the command-mock regression tests without changing host networking:
-
-```bash
-tests/force-proxy-whitelist.sh
-tests/proxy-bridge-lans.sh
-```
-
 ## Update
 
 ```bash
@@ -181,12 +181,22 @@ configuration and source. Deployment callers should use one 210-second outer
 guard for the entire generation command, including local hooks and permissions.
 Do not wrap the command in another retry loop.
 
-`--download-direct-fallback` opts into direct access after the first transport
-failure: with a configured proxy the sequence is proxy, direct, direct; without
-a configured proxy all three attempts are direct. Direct requests disable Wget
-proxy use explicitly, and fallback clears all upper/lower-case proxy variables
-only for that request. The default manual invocation retries using its original
-proxy environment and does not opt into direct fallback.
+Downloads use an HTTP proxy from `HTTP_PROXY` or `HTTPS_PROXY` according to
+the target scheme, with `ALL_PROXY` as the fallback. Lowercase settings
+take precedence. Set `NO_PROXY` to a comma-separated list of hosts,
+domain suffixes such as `*.lan.example`, or host and port pairs.
+Use `*` to bypass all proxies. A matching target or a missing proxy sends
+every attempt directly.
+
+With a proxy, `--download-direct-fallback` sends the first attempt through
+the proxy. After a transport failure, the remaining attempts go directly
+to the source. Without this flag, retries keep using the proxy. A proxy
+HTTP rejection, including a failed CONNECT response, stops the download.
+
+For a source-only update, a sibling `.mihomo-source-*` directory can hold
+`meta-config`, its own `.env` and an optional `meta-config.local`. When
+`meta-env` is absent there, the generator loads both helpers from
+`../mihomo`. The staging directory keeps its original permissions.
 
 `--refresh-providers-only` never generates or reloads configuration, changes
 configuration permissions, or updates the UI. Controller requests bypass proxy
@@ -214,9 +224,14 @@ the compatible script revision before enabling the new deployment calls.
 Before using `--download-direct-fallback`, also require the exact source marker
 `# meta-config-download-interface: 1` without executing the script.
 
-Local Linux regression tests (requests and firewall commands are mocked):
+## Tests
+
+Run the suite on Linux with Bash, GNU sed, GNU timeout and OpenSSL.
+The network tests use loopback servers and a temporary certificate.
+The shell tests mock network commands and firewall changes.
 
 ```bash
+python3 tests/test_http.py -v
 bash tests/config-stages.sh
 bash tests/controller-bind.sh
 bash tests/force-proxy-whitelist.sh
