@@ -68,7 +68,7 @@ class NoRedirects(HTTPRedirectHandler):
 
 
 def download(url, route, timeout):
-    request = Request(url)
+    request = Request(url, headers={"User-Agent": "MihomoProxyFetch/1.0"})
     if request.type not in ("http", "https") or not request.host:
         return 7
     use_proxy = route == "proxy"

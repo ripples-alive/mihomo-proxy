@@ -38,6 +38,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         authorized = self.headers.get("Authorization") == "Bearer " + SECRET
         server.calls.append((self.command, self.path, authorized, body))
+        server.user_agents.append(self.headers.get("User-Agent"))
         status, data = server.responses.get(self.path, (200, PROFILE))
         if status == 0:
             return  # closed connection before receiving a response
@@ -67,6 +68,7 @@ class Server(ThreadingHTTPServer):
     def __init__(self, context=None):
         super().__init__(("127.0.0.1", 0), Handler)
         self.calls = []
+        self.user_agents = []
         self.responses = {}
         self.extra_bytes = 0
         self.tunnel: ssl.SSLContext | None = None
@@ -148,6 +150,11 @@ class Requests(unittest.TestCase):
         self.assertEqual(records[0]["route"], "direct")
         self.assertEqual(records[-1]["stage"], "generate")
         self.assertEqual(len(self.origin.calls), 1)
+
+    def test_download_user_agent_survives_redirect(self):
+        self.origin.responses[SUBSCRIPTION] = (302, b"/profile")
+        self.run_cli(GENERATE)
+        self.assertEqual(self.origin.user_agents, ["MihomoProxyFetch/1.0"] * 2)
 
     def test_staged_generation(self):
         stage = self.base / ".mihomo-source-test"
@@ -350,6 +357,7 @@ class Requests(unittest.TestCase):
         script.write_text(script.read_text().replace("https://github.q2zy.com", self.origin.url))
         (self.root / "deb").mkdir()
         self.run_cli([], script="meta-download", MIHOMO_TAG="v1", MIHOMO_SUFFIX="-local")
+        self.assertEqual(self.origin.user_agents, ["MihomoProxyFetch/1.0"])
         self.assertTrue(self.origin.calls[0][1].endswith("/mihomo-linux-amd64-v1-v1.19.11.deb"))
         self.assertEqual((self.root / "deb/mihomo-linux-amd64-local-v1.19.11.deb").read_bytes(), PROFILE)
 
